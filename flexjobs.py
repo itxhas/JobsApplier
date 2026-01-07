@@ -53,7 +53,7 @@ def flexjobs(search_queries=None, max_jobs=30):
 
     information = []
     
-    print(f"[+] Starting browser for FlexJobs (browser will be visible)...")
+    print(f"[+] Starting browser for FlexJobs...")
     
     with sync_playwright() as p:
         # Get authenticated context
@@ -90,48 +90,25 @@ def flexjobs(search_queries=None, max_jobs=30):
                     print(f"[!] No jobs found for '{query}'")
                     continue
                 
-                # Try multiple selectors for job list items
-                # Subagent found that jobs are best identified by their title link ID
-                job_selectors = [
-                    'div:has(a[id^="job-name-"])',
-                    'li:has(a[id^="job-name-"])',
-                    'div[id].sc-111946d-0'
-                ]
+                # Try to find job list items by looking for job title links
+                print("[!] Looking for job links...")
+                job_links_elements = page.locator('a[id^="job-name-"]').all()
                 
-                job_links_elements = []
-                for selector in job_selectors:
-                    elements = page.locator(selector).all()
-                    if elements:
-                        print(f"[+] Found {len(elements)} jobs using selector: {selector}")
-                        job_links_elements = elements
-                        break
-                
-                # If no jobs found with container selectors, try finding links directly
                 if not job_links_elements:
-                    print("[!] converting to link search...")
-                    job_links_elements = page.locator('a[id^="job-name-"]').all()
-
+                    # Alternative selector
+                    job_links_elements = page.locator('a[href*="/job/"]').all()
+                
                 print(f"[+] Found {len(job_links_elements)} potential job listings")
                 
                 # Process jobs
                 processed_urls = set()
                 
-                for job_item in job_links_elements:
+                for job_link in job_links_elements:
                     if jobs_collected >= max_jobs:
                         break
                         
                     try:
-                        # Find link
-                        # If we have the link element directly
-                        if job_item.evaluate("el => el.tagName === 'A'"):
-                             link_elem = job_item
-                        else:
-                             link_elem = job_item.locator('a[id^="job-name-"]').first
-                        
-                        if link_elem.count() == 0:
-                            continue
-                            
-                        job_url = link_elem.get_attribute('href')
+                        job_url = job_link.get_attribute('href')
                         if not job_url:
                             continue
                             
@@ -147,271 +124,354 @@ def flexjobs(search_queries=None, max_jobs=30):
                         
                         print(f"[+] Processing job {jobs_collected+1}/{max_jobs}: {job_url}")
                         
-                        # Navigate to job page - Use a fresh page to avoid messing up the search list
+                        # Navigate to job page
                         new_page = context.new_page()
                         try:
                             new_page.goto(job_url, timeout=45000)
-                            time.sleep(1) # Wait for render
+                            time.sleep(2) # Wait for render
                             
-                            # Extract Title
+                            # DEBUG: Save page content for inspection
+                            # with open("debug_page.html", "w", encoding="utf-8") as f:
+                            #     f.write(new_page.content())
+                            
+                            # EXTRACT DATE POSTED - FIXED
+                            date_posted = today  # Default to today
+                            try:
+                                # Look for the Date Posted element with ID
+                                date_elem = new_page.locator('#date-posted').first
+                                if date_elem.count() > 0:
+                                    # Get the parent li and then find the value
+                                    parent_li = date_elem.locator('xpath=..').locator('xpath=..').first
+                                    if parent_li.count() > 0:
+                                        # Find the value paragraph
+                                        value_p = parent_li.locator('p.sc-db2f117-4, p.eHdPlV').first
+                                        if value_p.count() > 0:
+                                            date_text = value_p.inner_text().strip()
+                                            if date_text:
+                                                # Convert date from MM/DD/YY to YYYY-MM-DD
+                                                try:
+                                                    month, day, year = date_text.split('/')
+                                                    if len(year) == 2:
+                                                        year = '20' + year
+                                                    date_posted = f"{year}-{month.zfill(2)}-{day.zfill(2)}"
+                                                except:
+                                                    pass
+                            except Exception as e:
+                                print(f"[!] Error extracting date posted: {e}")
+                            
+                            # Alternative date extraction if above fails
+                            if date_posted == today:
+                                try:
+                                    date_text = new_page.locator('text=Date Posted:').first.inner_text()
+                                    if date_text:
+                                        date_match = re.search(r'(\d{1,2}/\d{1,2}/\d{2,4})', date_text)
+                                        if date_match:
+                                            date_str = date_match.group(1)
+                                            month, day, year = date_str.split('/')
+                                            if len(year) == 2:
+                                                year = '20' + year
+                                            date_posted = f"{year}-{month.zfill(2)}-{day.zfill(2)}"
+                                except:
+                                    pass
+
+                            # EXTRACT TITLE - FIXED
                             title = ""
-                            title_selectors = ['h1', 'a[id^="job-name-"]', '.job-title']
-                            for sel in title_selectors:
-                                if new_page.locator(sel).count() > 0:
-                                    title = new_page.locator(sel).first.inner_text().strip()
-                                    if title:
-                                        title = title.replace("Title:", "").strip()
-                                        break
-                            if not title:
+                            try:
+                                # First try h1 with the specific class from HTML sample
+                                h1_elem = new_page.locator('h1.sc-55b3af4-5, h1.eKpDOr').first
+                                if h1_elem.count() > 0:
+                                    span_elem = h1_elem.locator('span.sc-55b3af4-6, span.gCxXEw').first
+                                    if span_elem.count() > 0:
+                                        title = span_elem.inner_text().strip()
+                                    else:
+                                        title = h1_elem.inner_text().strip()
+                                else:
+                                    # Fallback to regular h1
+                                    h1_elem = new_page.locator('h1').first
+                                    if h1_elem.count() > 0:
+                                        title = h1_elem.inner_text().strip()
+                                        
+                                # Clean title
+                                if title:
+                                    title = title.replace("Title:", "").strip()
+                            except Exception as e:
+                                print(f"[!] Error extracting title: {e}")
                                 title = new_page.title().split('|')[0].strip()
 
-                            # Extract Company 
-                            # Subagent couldn't find a clean selector, so we use heuristics
+                            # EXTRACT COMPANY NAME - FIXED
                             company = ""
-                            # Often in the detail header or sidebar
-                            company_selectors = ['a[id^="company-link-"]', '.company-name', 'h2']
-                            for sel in company_selectors:
-                                if new_page.locator(sel).count() > 0:
-                                    text = new_page.locator(sel).first.inner_text().strip()
-                                    if text and "Job Description" not in text and len(text) < 50:
-                                        company = text
-                                        break
-                            
-                            # Extract Location
-                            location = "Remote"
-                            loc_selectors = ['#job-location', '.job-location']
-                            for sel in loc_selectors:
-                                if new_page.locator(sel).count() > 0:
-                                    location = new_page.locator(sel).first.inner_text().strip().replace("Location:", "").strip()
-                                    break
-
-                            # Extract Description - CLEAN VERSION
-                            job_description = ""
-                            # Subagent hints at large text block or specific ID
-                            desc_selectors = [
-                                '#job-description', 
-                                '.job-description', 
-                                '[class*="JobDescription"]',
-                                'div.content'
-                            ]
-                            
-                            found_desc_elem = None
-                            for sel in desc_selectors:
-                                if new_page.locator(sel).count() > 0:
-                                    found_desc_elem = new_page.locator(sel).first
-                                    job_description = found_desc_elem.inner_text().strip()
-                                    if len(job_description) > 50:
-                                        break
-                            
-                            # Fallback: Find "Job Description" header
-                            if not job_description:
-                                try:
-                                    job_description = new_page.evaluate("""() => {
-                                        const headers = Array.from(document.querySelectorAll('h2, h3'));
-                                        const header = headers.find(h => h.innerText.includes('Job Description'));
-                                        if (header && header.parentElement) {
-                                            return header.parentElement.innerText;
-                                        }
-                                        return "";
-                                    }""")
-                                except:
-                                    pass
-
-                            if not job_description:
-                                # Fallback to main article
-                                article = new_page.locator('article, main').first
-                                if article.count() > 0:
-                                    job_description = article.inner_text().strip()
-
-                            # Refine Title from Description (if present)
-                            # User HTML showed: Title: Customer Success ...
-                            title_match = re.search(r"Title:\s*(.+)", job_description)
-                            if title_match:
-                                better_title = title_match.group(1).strip()
-                                if better_title:
-                                    title = better_title
-                            
-                            # Extract Company
-                            company = ""
-                            
-                            # Strategy 1: "About [Company]" in description
-                            if not company:
-                                about_match = re.search(r"About\s+([A-Z][a-zA-Z0-9\s\.]+?)(?:\r|\n|$)", job_description)
-                                if about_match:
-                                    company_candidate = about_match.group(1).strip()
-                                    if company_candidate not in ["the usage", "the role", "this position", "our team", "us"]:
-                                        company = company_candidate
-
-                            # Strategy 2: Internal FlexJobs Company Link
-                            if not company:
-                                try:
-                                    comp_link = new_page.locator('a[href*="/remote-jobs/company/"], a[href*="/company/"]').first
-                                    if comp_link.count() > 0:
-                                        # e.g. /remote-jobs/company/melaleuca
-                                        href_comp = comp_link.get_attribute('href')
-                                        if href_comp:
-                                            company = href_comp.split("/")[-1].replace("-", " ").title()
-                                except:
-                                    pass
-
-                            # Strategy 3: Apply Link URL (External)
-                            if not company:
-                                try:
-                                    apply_btn = new_page.locator('a#apply-btn, a:has-text("Apply")').first
-                                    if apply_btn.count() > 0:
-                                        href = apply_btn.get_attribute('href')
-                                        if href:
-                                            if "ashbyhq.com" in href:
-                                                company = href.split("ashbyhq.com/")[-1].split("/")[0]
-                                            elif "greenhouse.io" in href:
-                                                company = href.split("greenhouse.io/")[-1].split("/")[0]
-                                            elif "lever.co" in href:
-                                                company = href.split("lever.co/")[-1].split("/")[0]
-                                            
-                                            if company:
-                                                company = company.replace("-", " ").title()
-                                except:
-                                    pass
-
-                            # Strategy 3: Fallback selectors (often hidden)
-                            if not company:
-                                company_selectors = ['a[id^="company-link-"]', '.company-name']
-                                for sel in company_selectors:
-                                    if new_page.locator(sel).count() > 0:
-                                        text = new_page.locator(sel).first.inner_text().strip()
-                                        if text and "Job Description" not in text:
-                                            company = text
-                                            break
-                            
-                            # Clean up description noise (remove metadata lines)
-                            clean_desc_lines = []
-                            for line in job_description.split('\n'):
-                                line_clean = line.strip()
-                                if not line_clean:
-                                    continue
-                                # Skip lines that are just metadata headers if they are short
-                                if any(line_clean.lower().startswith(x) for x in ["title:", "location:", "employment type", "location type", "department", "job description:"]):
-                                    pass
-                                else:
-                                    clean_desc_lines.append(line)
-                            
-                            # Reassemble description or use the raw one if cleaning reduced it too much
-                            if len(clean_desc_lines) > 2:
-                                job_description = "\n".join(clean_desc_lines)
-                            else:
-                                # Fallback to raw if we stripped too much
-                                pass 
-
-                            # Clean up description noise (standard)
-                            noise = ["Skip to content", "Dashboard", "FlexJobs"]
-                            if any(x in job_description[:100] for x in noise):
-                                if "Job Description" in job_description:
-                                    job_description = job_description.split("Job Description")[-1]
-
-                            # Description Cleaning: Remove "Job Description" header robustly
-                            job_description = re.sub(r'(?i)^Job Description[:\s]*', '', job_description).strip()
-                            if "Job Description" in job_description:
-                                # Split and take last part, but be careful
-                                parts = job_description.split("Job Description")
-                                if len(parts) > 1 and len(parts[-1]) > 100:
-                                     job_description = parts[-1].strip()
-
-                            # Format description to be one line as requested
-                            job_description = " ".join(job_description.split()) # Replaces all whitespace with single space
-
-                            # Extract Salary from Metadata (Primary Source)
-                            salary_text = ""
                             try:
-                                # Strategy 1: Find li container that has "Salary:"
-                                # <li class...><p>Salary:</p><p...>Value</p></li>
-                                salary_li = new_page.locator('li').filter(has_text="Salary:").first
-                                if salary_li.count() > 0:
-                                    # Get text of the value (usually the second paragraph or the text not "Salary:")
-                                    full_text = salary_li.inner_text()
-                                    # Remove "Salary:"
-                                    salary_text = full_text.replace("Salary:", "").strip()
-                                    
-                                    if "We're sorry" in salary_text:
-                                        salary_text = ""
+                                # Method 1: Look for h2 after h1 (based on HTML sample)
+                                company_h2 = new_page.locator('h2').first
+                                if company_h2.count() > 0:
+                                    company_text = company_h2.inner_text().strip()
+                                    # Check if this looks like a company name (not other text)
+                                    if (company_text and 
+                                        len(company_text) < 100 and 
+                                        not company_text.startswith("See Current") and
+                                        not company_text.startswith("Report Job") and
+                                        "Job Description" not in company_text):
+                                        company = company_text
                                 
-                                # Strategy 2: If finding by li failed, try specific p tag pairing
-                                if not salary_text:
-                                    salary_labels = new_page.locator('p').filter(has_text=re.compile(r'^\s*Salary:\s*$')).all()
-                                    for label in salary_labels:
-                                        val_elem = label.locator('xpath=following-sibling::p').first
-                                        if val_elem.count() > 0:
-                                            salary_text = val_elem.inner_text().strip()
-                                            if "We're sorry" not in salary_text:
-                                                break
-                            except Exception as e:
-                                print(f"[!] Error extracting salary metadata: {e}")
+                                # Method 2: Look for company link
+                                if not company:
+                                    company_link = new_page.locator('a[href*="/remote-jobs/company/"]').first
+                                    if company_link.count() > 0:
+                                        href = company_link.get_attribute('href')
+                                        if href:
+                                            # Extract company name from URL
+                                            company_name = href.split('/')[-1]
+                                            company = company_name.replace('-', ' ').title()
                                 
-                            if salary_text:
-                                print(f"[+] Found Salary Metadata: {salary_text}")
-                            elif "14.40" in new_page.content(): # Debug check
-                                print("[!] Salary '14.40' found in page source but not extracted!")
-
-                            # Analysis
-                            # Role Code logic: Title > Query
-                            role_type = 'EA' # Default
+                                # Method 3: Check for "About [Company]" in description
+                                if not company:
+                                    content = new_page.content()
+                                    about_match = re.search(r'About\s+([A-Z][a-zA-Z0-9\s&]+?)(?:\s|\.|$)', content)
+                                    if about_match:
+                                        company_candidate = about_match.group(1).strip()
+                                        if len(company_candidate) > 1:
+                                            company = company_candidate
                             
-                            # Check Title first
+                            except Exception as e:
+                                print(f"[!] Error extracting company: {e}")
+
+                            # EXTRACT LOCATION/REGION - FIXED
+                            location = "Remote"
+                            country_code = "US"
+                            try:
+                                # Look for Location: in li elements
+                                location_items = new_page.locator('li').filter(has_text=re.compile(r'^Location:', re.I)).all()
+                                for loc_item in location_items:
+                                    if "Location:" in loc_item.inner_text():
+                                        # Get the div with location text
+                                        location_div = loc_item.locator('div.sc-db2f117-13, div.bFomcw').first
+                                        if location_div.count() > 0:
+                                            location = location_div.inner_text().strip()
+                                            # Clean up - get only the location part
+                                            location = location.split('\n')[0].strip()
+                                            break
+                                        else:
+                                            # Fallback: extract from inner text
+                                            loc_text = loc_item.inner_text()
+                                            location = loc_text.replace("Location:", "").strip()
+                                            location = location.split('\n')[0].strip()
+                                            break
+                                
+                                # If location is still "Remote", check for "Remote Work Level"
+                                if location == "Remote":
+                                    remote_elem = new_page.locator('li').filter(has_text=re.compile(r'^Remote Work Level:', re.I)).first
+                                    if remote_elem.count() > 0:
+                                        remote_text = remote_elem.inner_text()
+                                        location = remote_text.replace("Remote Work Level:", "").strip()
+                                
+                                # Determine country code
+                                location_lower = location.lower()
+                                if "us national" in location_lower or "united states" in location_lower or "usa" in location_lower:
+                                    country_code = "US"
+                                elif any(x in location_lower for x in ["canada", "toronto", "vancouver", "montreal"]):
+                                    country_code = "CA"
+                                elif any(x in location_lower for x in ["uk", "united kingdom", "london", "england"]):
+                                    country_code = "UK"
+                                elif any(x in location_lower for x in ["australia", "sydney", "melbourne"]):
+                                    country_code = "AU"
+                                elif "remote" in location_lower:
+                                    # Default to US for remote jobs
+                                    country_code = "US"
+                                    
+                            except Exception as e:
+                                print(f"[!] Error extracting location: {e}")
+
+                            # EXTRACT JOB SCHEDULE (Timezone/Work Schedule) - FIXED
+                            job_schedule = ""
+                            try:
+                                schedule_elem = new_page.locator('li').filter(has_text=re.compile(r'^Job Schedule:', re.I)).first
+                                if schedule_elem.count() > 0:
+                                    # Try to get the value paragraph
+                                    value_p = schedule_elem.locator('p.sc-db2f117-4, p.eHdPlV').first
+                                    if value_p.count() > 0:
+                                        job_schedule = value_p.inner_text().strip()
+                                    else:
+                                        # Extract from text
+                                        schedule_text = schedule_elem.inner_text()
+                                        job_schedule = schedule_text.replace("Job Schedule:", "").strip()
+                            except Exception as e:
+                                print(f"[!] Error extracting job schedule: {e}")
+
+                            # EXTRACT SALARY - FIXED
+                            salary_range = ""
+                            try:
+                                salary_elem = new_page.locator('li').filter(has_text=re.compile(r'^Salary:', re.I)).first
+                                if salary_elem.count() > 0:
+                                    # Try to get the value paragraph
+                                    value_p = salary_elem.locator('p.sc-db2f117-4, p.eHdPlV').first
+                                    if value_p.count() > 0:
+                                        salary_text = value_p.inner_text().strip()
+                                        # Check if it's the "no salary" message
+                                        if "We're sorry" not in salary_text and "did not include" not in salary_text:
+                                            salary_range = salary_text
+                                        else:
+                                            salary_range = "Not disclosed"
+                                    else:
+                                        # Extract from text
+                                        salary_text = salary_elem.inner_text()
+                                        salary_text = salary_text.replace("Salary:", "").strip()
+                                        if "We're sorry" not in salary_text and "did not include" not in salary_text:
+                                            salary_range = salary_text
+                                        else:
+                                            salary_range = "Not disclosed"
+                            except Exception as e:
+                                print(f"[!] Error extracting salary: {e}")
+                            
+                            # If salary not found in metadata, try to parse from description
+                            if not salary_range:
+                                try:
+                                    salary_range, _, _ = parse_salary(new_page.content())
+                                except:
+                                    pass
+
+                            # EXTRACT JOB DESCRIPTION - FIXED
+                            job_description = ""
+                            try:
+                                # Method 1: Look for the job description div with specific ID
+                                desc_div = new_page.locator('#job-description').first
+                                if desc_div.count() > 0:
+                                    # Get the inner content div
+                                    inner_div = desc_div.locator('div.sc-db2f117-7, div.iweTfm').first
+                                    if inner_div.count() > 0:
+                                        job_description = inner_div.inner_text().strip()
+                                    else:
+                                        job_description = desc_div.inner_text().strip()
+                                
+                                # Method 2: If still empty, look for "Job Description" header
+                                if not job_description:
+                                    job_desc_header = new_page.locator('text=Job Description').first
+                                    if job_desc_header.count() > 0:
+                                        # Get the parent container
+                                        parent = job_desc_header.locator('xpath=..').locator('xpath=..').first
+                                        if parent.count() > 0:
+                                            job_description = parent.inner_text().strip()
+                                
+                                # Method 3: Extract from page content using regex
+                                if not job_description:
+                                    content = new_page.content()
+                                    # Look for job description section
+                                    desc_match = re.search(r'<div[^>]*id="job-description"[^>]*>.*?<div[^>]*class="[^"]*iweTfm[^"]*"[^>]*>(.*?)</div>', content, re.DOTALL)
+                                    if desc_match:
+                                        # Extract text from HTML
+                                        html_content = desc_match.group(1)
+                                        # Remove HTML tags
+                                        clean_text = re.sub(r'<[^>]+>', ' ', html_content)
+                                        clean_text = re.sub(r'\s+', ' ', clean_text).strip()
+                                        job_description = clean_text
+                                
+                                # Clean up the description
+                                if job_description:
+                                    # Remove "Job Description" header if present at start
+                                    job_description = re.sub(r'^(?i)job\s*description\s*[:]*\s*', '', job_description)
+                                    # Remove common noise
+                                    noise_phrases = ["Skip to content", "Dashboard", "FlexJobs", "See Current", "Report Job"]
+                                    for phrase in noise_phrases:
+                                        job_description = job_description.replace(phrase, "")
+                                    # Clean extra whitespace
+                                    job_description = ' '.join(job_description.split())
+                                    
+                            except Exception as e:
+                                print(f"[!] Error extracting job description: {e}")
+                            
+                            # If description is still too short, use page content as fallback
+                            if len(job_description) < 100:
+                                try:
+                                    # Get main content area
+                                    main_content = new_page.locator('main, article, .content').first
+                                    if main_content.count() > 0:
+                                        job_description = main_content.inner_text().strip()
+                                        # Clean it
+                                        job_description = ' '.join(job_description.split())
+                                except:
+                                    pass
+
+                            # DETERMINE ROLE TYPE
+                            role_type = 'EA'  # Default
                             title_lower = title.lower()
-                            if 'customer' in title_lower or 'success' in title_lower or 'support' in title_lower or 'client' in title_lower:
+                            if any(keyword in title_lower for keyword in ['customer', 'success', 'support', 'client']):
                                 role_type = 'CS'
-                            elif 'executive' in title_lower or 'assistant' in title_lower or 'admin' in title_lower:
+                            elif any(keyword in title_lower for keyword in ['executive', 'assistant', 'admin', 'administrative']):
                                 role_type = 'EA'
                             else:
-                                # Fallback to Query
-                                q_lower = query.lower()
-                                if 'customer' in q_lower or 'success' in q_lower:
+                                # Fallback to query
+                                query_lower = query.lower()
+                                if any(keyword in query_lower for keyword in ['customer', 'success']):
                                     role_type = 'CS'
-                                elif 'executive' in q_lower or 'assistant' in q_lower:
+                                elif any(keyword in query_lower for keyword in ['executive', 'assistant']):
                                     role_type = 'EA'
+
+                            # CALCULATE RANKING
+                            salary_annual = None
+                            if salary_range and salary_range != "Not disclosed":
+                                try:
+                                    _, salary_annual, _ = parse_salary(salary_range)
+                                except:
+                                    pass
                             
-                            # Parse salary (use metadata text if found, else description)
-                            if salary_text:
-                                salary_range, salary_annual, _ = parse_salary(salary_text)
-                            else:
-                                salary_range, salary_annual, _ = parse_salary(job_description)
-                            
-                            country_code = "US" 
                             ranking = calculate_ranking(job_description, title, role_type, salary_annual, country_code)
-                            key_requirements = extract_key_requirements(job_description)
                             
-                            # Cover Letter
-                            cover_letter = ""
+                            # EXTRACT KEY REQUIREMENTS
+                            key_requirements = ""
                             try:
-                                cover_letter = generate_cover_letter(job_description, title, company, role_type, job_url)
+                                key_requirements = extract_key_requirements(job_description)
                             except:
                                 pass
 
-                            # Add to batch
+                            # GENERATE COVER LETTER
+                            cover_letter = ""
+                            try:
+                                cover_letter = generate_cover_letter(job_description, title, company, role_type, job_url)
+                            except Exception as e:
+                                print(f"[!] Error generating cover letter: {e}")
+                                cover_letter = "[Cover letter generation failed]"
+
+                            # GET APPLY LINK
+                            apply_link = job_url  # Default to job page
+                            try:
+                                apply_btn = new_page.locator('a#apply-btn, a:has-text("Apply")').first
+                                if apply_btn.count() > 0:
+                                    href = apply_btn.get_attribute('href')
+                                    if href and href.startswith('http'):
+                                        apply_link = href
+                            except:
+                                pass
+
+                            # Create data batch for spreadsheet
                             batch = [
-                                today,
-                                job_url,
-                                company,
-                                title,
-                                role_type,
-                                country_code,
-                                location,
-                                salary_range,
-                                ranking,
-                                "Ready to Apply",
-                                '', '', '',
-                                cover_letter,
-                                '',
-                                job_description[:5000].strip(),
-                                key_requirements,
-                                job_url
+                                date_posted,       # Date Found (should be date posted, not today)
+                                job_url,           # Job Link
+                                company,           # Company Name
+                                title,             # Job Title
+                                role_type,         # Role Type
+                                location,          # Country / Region
+                                job_schedule,      # Job Timezone/Schedule
+                                salary_range,      # Salary Range
+                                ranking,           # Ranking
+                                "Ready to Apply",  # Status
+                                '',                # Date Applied
+                                '',                # Follow Up Date
+                                '',                # Interview Date
+                                cover_letter,      # Cover Letter Text
+                                '',                # Notes
+                                job_description[:5000].strip() if job_description else '',  # Job Description (truncated)
+                                key_requirements,  # Key Requirements / Keywords
+                                apply_link         # Apply Link
                             ]
                             
                             information.append(batch)
                             jobs_collected += 1
-                            print(f"[+] Added job {jobs_collected}/{max_jobs}: {title} ({role_type}) | Company: {company} | Salary: {salary_range}")
+                            print(f"[+] Added job {jobs_collected}/{max_jobs}: {title} at {company} ({role_type})")
+                            print(f"    Location: {location} | Schedule: {job_schedule} | Salary: {salary_range} | Date: {date_posted}")
                             
                         except Exception as e:
                             print(f"[!] Error processing job details: {e}")
+                            import traceback
+                            traceback.print_exc()
                         finally:
                             new_page.close()
                             
@@ -421,6 +481,8 @@ def flexjobs(search_queries=None, max_jobs=30):
                         
             except Exception as e:
                 print(f"[!] Error searching query '{query}': {e}")
+                import traceback
+                traceback.print_exc()
                 
         browser.close()
         

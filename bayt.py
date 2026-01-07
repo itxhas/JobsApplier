@@ -1,20 +1,28 @@
 """
-Scraper for Bayt.com
+Scraper for Bayt.com using Playwright
 """
 
-import requests
-from bs4 import BeautifulSoup
-from datetime import datetime
+import time
+import re
+import random
+from datetime import datetime, timedelta
+from playwright.sync_api import sync_playwright
+
 from chatgpt import analyze_job_fit, generate_cover_letter, detect_role_type
 from gsheet_api import get_existing_job_links, initialize_sheet, append_rows, dropdown_menu, get_values
 from ranking_utils import parse_salary, calculate_ranking, extract_key_requirements
 
-today = datetime.now().strftime('%Y-%m-%d')
+# Configuration fallback
+try:
+    from config import HEADLESS_BROWSER
+except ImportError:
+    HEADLESS_BROWSER = False
 
+today = datetime.now().strftime('%Y-%m-%d')
 
 def bayt(search_queries=None, max_jobs=50):
     """
-    Scrape job listings from Bayt.com
+    Scrape job listings from Bayt.com using Playwright
     
     Args:
         search_queries: List of search terms (default: ['executive assistant', 'customer success'])
@@ -30,185 +38,313 @@ def bayt(search_queries=None, max_jobs=50):
     if search_queries is None:
         search_queries = ['executive assistant', 'customer success']
 
-    headers = {
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36',
-        'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-        'Accept-Language': 'en-US,en;q=0.9,ar;q=0.8',
-    }
-
     information = []
     
-    with requests.Session() as session:
-        session.headers.update(headers)
+    print(f"[+] Starting browser for Bayt...")
+    
+    with sync_playwright() as p:
+        # Launch browser with stealth settings
+        browser = p.chromium.launch(
+            headless=HEADLESS_BROWSER,
+            args=[
+                '--disable-http2',
+                '--no-sandbox',
+                '--disable-setuid-sandbox',
+                '--disable-blink-features=AutomationControlled'
+            ]
+        )
+        context = browser.new_context(
+            viewport={'width': 1280, 'height': 800},
+            user_agent='Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
+        )
+        
+        # Add stealth script
+        context.add_init_script("""
+            Object.defineProperty(navigator, 'webdriver', {
+                get: () => undefined
+            });
+        """)
         
         for query in search_queries:
+            page_num = 1
             jobs_collected = 0
-            page = 1
             
-            while jobs_collected < max_jobs:
-                # Bayt.com search URL (adjust based on actual site structure)
-                search_url = f"https://www.bayt.com/en/jobs/?keywords={query.replace(' ', '+')}&page={page}"
+            # Create a new page for searching
+            page = context.new_page()
+            
+            try:
+                # Initial search URL
+                search_url = f"https://www.bayt.com/en/jobs/?keywords={query.replace(' ', '+')}&page={page_num}"
+                print(f"\n[+] Searching Bayt for: '{query}'")
+                print(f"[+] URL: {search_url}")
                 
                 try:
-                    response = session.get(search_url, timeout=30)
-                    response.raise_for_status()
-                    soup = BeautifulSoup(response.content, 'html.parser')
+                    page.goto(search_url, timeout=60000)
+                    time.sleep(3) # Wait for load
                     
-                    # TODO: Parse job listings from Bayt.com HTML structure
-                    # Find the actual selectors for job listings
-                    job_listings = soup.find_all('li', class_='has-pointer-d')  # Placeholder selector
+                    # Handle any popups/overlays if they appear
+                    try:
+                        page.locator('.p-close, .close, button[aria-label="Close"]').first.click(timeout=3000)
+                    except:
+                        pass
+                except Exception as e:
+                    print(f"[!] Error accessing search page: {e}")
+                    continue
+                
+                while jobs_collected < max_jobs:
+                    print(f"    Processing page {page_num}...")
                     
-                    if not job_listings:
-                        break  # No more jobs
-                    
-                    for job_elem in job_listings:
-                        if jobs_collected >= max_jobs:
+                    # Wait for results
+                    try:
+                        page.wait_for_selector('li[data-js-job]', timeout=15000)
+                    except:
+                        # Try alternative selector
+                        if page.locator('.jb-row').count() == 0:
+                            print("[!] No job list found or timeout")
                             break
                         
+                    # Find all job cards
+                    job_cards = page.locator('li[data-js-job], .jb-row').all()
+                    
+                    if not job_cards:
+                        print("[!] No jobs found on this page")
+                        break
+                        
+                    print(f"[+] Found {len(job_cards)} job cards on page {page_num}")
+                    
+                    for card in job_cards:
+                        if jobs_collected >= max_jobs:
+                            break
+                            
                         try:
-                            # Extract job information (adjust selectors based on actual HTML)
-                            title_elem = job_elem.find('h2', class_='jb-title')
-                            if not title_elem:
+                            # 1. Title & Link
+                            title_elem = card.locator('h2 a, h3 a, .job-title a').first
+                            if title_elem.count() == 0:
+                                continue
+                                
+                            title = title_elem.inner_text().strip()
+                            # Title cleaning: sometimes it has "New" or other tags
+                            title = title.split('\n')[0].strip()
+                            
+                            href = title_elem.get_attribute('href')
+                            if not href:
+                                continue
+                                
+                            if href.startswith('/'):
+                                href = f"https://www.bayt.com{href}"
+                                
+                            # Skip if seen
+                            if href in existing_links:
                                 continue
                             
-                            link_elem = title_elem.find('a')
-                            if not link_elem:
-                                continue
+                            existing_links.add(href)
                             
-                            title = link_elem.get_text(strip=True)
-                            job_link = link_elem.get('href', '')
+                            # 2. Company
+                            company = ""
+                            company_elem = card.locator('.job-company-location-wrapper a.t-bold, .company-name').first
+                            if company_elem.count() > 0:
+                                company = company_elem.inner_text().strip()
+                            else:
+                                # Fallback to img title
+                                img_elem = card.locator('img.jb-logo').first
+                                if img_elem.count() > 0:
+                                    company = img_elem.get_attribute('title') or ""
+                                    
+                            # 3. Location
+                            location = ""
+                            loc_container = card.locator('.job-company-location-wrapper .t-mute.t-small, .location').first
+                            if loc_container.count() > 0:
+                                location = loc_container.inner_text().strip()
+                                # Clean up formatting
+                                location = location.replace('·', ',')
+                                location = " ".join(location.split())
+                                
+                            # 4. Date Posted
+                            date_posted_str = today # Default
+                            # Look for data-automation-jobactivedate or specific spans
+                            date_elem = card.locator('span[data-automation-id="job-active-date"], .jb-date span').first
+                            if date_elem.count() > 0:
+                                date_text = date_elem.inner_text().strip()
+                                date_posted_str = parse_relative_date(date_text)
+                                
+                            # 5. Salary
+                            salary_text = ""
+                            salary_elem = card.locator('.jb-label-salary, .salary').first
+                            if salary_elem.count() > 0:
+                                salary_text = salary_elem.inner_text().strip()
+                                
+                            # 6. Schedule / Remote
+                            schedule_text = ""
+                            remote_elem = card.locator('.jb-label-remote').first
+                            career_elem = card.locator('.jb-label-careerlevel').first
                             
-                            # Make absolute URL if relative
-                            if job_link.startswith('/'):
-                                job_link = f"https://www.bayt.com{job_link}"
+                            features = []
+                            if remote_elem.count() > 0: features.append(remote_elem.inner_text().strip())
+                            if career_elem.count() > 0: features.append(career_elem.inner_text().strip())
                             
-                            # Skip if duplicate
-                            if job_link in existing_links:
-                                continue
+                            schedule_text = ", ".join(features)
                             
-                            existing_links.add(job_link)
+                            # 7. Job Description (Summary from card)
+                            description = ""
+                            desc_elem = card.locator('.jb-descr, .summary').first
+                            if desc_elem.count() > 0:
+                                description = desc_elem.inner_text().strip()
+                                description = description.replace("Summary:", "").strip()
+                                
+                            # Format description to be one line
+                            description = " ".join(description.split())
                             
-                            # Extract other fields
-                            company_elem = job_elem.find('b', class_='jb-company-name')
-                            company = company_elem.get_text(strip=True) if company_elem else ''
+                            full_description = description
                             
-                            location_elem = job_elem.find('span', class_='jb-location')
-                            location = location_elem.get_text(strip=True) if location_elem else ''
+                            # Determine Role Type
+                            role_type = 'EA'
+                            title_lower = title.lower()
+                            query_lower = query.lower()
                             
-                            # Get full job description
-                            try:
-                                job_page = session.get(job_link, timeout=30)
-                                job_soup = BeautifulSoup(job_page.content, 'html.parser')
-                                desc_elem = job_soup.find('div', class_='job-description')
-                                job_description = desc_elem.get_text(strip=True, separator=' ') if desc_elem else ''
-                            except:
-                                job_description = ''
-                            
-                            # Detect role type
-                            role_type = detect_role_type(title, job_description)
-                            if not role_type:
+                            if any(x in title_lower for x in ['customer', 'success', 'support', 'client', 'service']):
+                                role_type = 'CS'
+                            elif any(x in title_lower for x in ['executive', 'assistant', 'admin', 'personal assistant']):
                                 role_type = 'EA'
+                            else:
+                                if any(x in query_lower for x in ['customer', 'success']):
+                                    role_type = 'CS'
+                                elif any(x in query_lower for x in ['executive', 'assistant']):
+                                    role_type = 'EA'
+                                    
+                            # Parse salary
+                            salary_range, salary_annual, _ = parse_salary(salary_text if salary_text else description)
+                            if not salary_range and salary_text:
+                                salary_range = salary_text
                             
-                            # Parse salary (Bayt often shows salary in job listing)
-                            salary_elem = job_elem.find('span', class_='jb-salary')
-                            salary_text = salary_elem.get_text(strip=True) if salary_elem else ''
-                            salary_range, salary_annual, _ = parse_salary(salary_text)
+                            # Determine Country Code
+                            country_code = "PK" # Default
+                            loc_upper = location.upper()
+                            if "UAE" in loc_upper or "DUBAI" in loc_upper or "EMIRATES" in loc_upper:
+                                country_code = "AE"
+                            elif "SAUDI" in loc_upper or "KSA" in loc_upper:
+                                country_code = "SA"
+                            elif "QATAR" in loc_upper:
+                                country_code = "QA"
+                            elif "KUWAIT" in loc_upper:
+                                country_code = "KW"
+                            elif "EGYPT" in loc_upper:
+                                country_code = "EG"
+                            elif "PAKISTAN" in loc_upper or "PK" in loc_upper:
+                                country_code = "PK"
+                                
+                            ranking = calculate_ranking(full_description, title, role_type, salary_annual, country_code)
+                            key_requirements = extract_key_requirements(full_description)
                             
-                            # Extract country/region (Bayt is Middle East focused, often UAE)
-                            country_code = extract_country_from_location(location)
-                            if not country_code and 'dubai' in location.lower():
-                                country_code = 'AE'
-                            
-                            # Calculate ranking
-                            ranking = calculate_ranking(job_description, title, role_type, salary_annual, country_code)
-                            
-                            # Extract key requirements
-                            key_requirements = extract_key_requirements(job_description)
-                            
-                            # Generate cover letter
-                            try:
-                                cover_letter = generate_cover_letter(job_description, title, company, role_type, job_link)
-                            except Exception as e:
-                                print(f"[!] Error generating cover letter for {title}: {e}")
-                                cover_letter = ""
-                            
-                            # Build row
+                            # Cover Letter
+                            cover_letter = "" 
+                            if len(full_description) > 50:
+                                try:
+                                    cover_letter = generate_cover_letter(full_description, title, company, role_type, href)
+                                except:
+                                    pass
+                                    
+                            # Batch
                             batch = [
-                                today,
-                                job_link,
-                                company,
-                                title,
-                                role_type,
-                                country_code,
-                                location,
-                                salary_range,
-                                ranking,
-                                "Ready to Apply",
+                                date_posted_str,  # Date Found
+                                href,             # Job Link
+                                company,          # Company Name
+                                title,            # Job Title
+                                role_type,        # Role Type
+                                location,         # Country / Region
+                                schedule_text,    # Job Timezone
+                                salary_range,     # Salary Range
+                                ranking,          # Ranking
+                                "Ready to Apply", # Status
                                 '',
                                 '',
                                 '',
                                 cover_letter,
                                 '',
-                                job_description[:5000],
-                                key_requirements,
-                                job_link
+                                full_description, # Job Description
+                                key_requirements, # Key Requirements
+                                href              # Apply Link
                             ]
                             
                             information.append(batch)
                             jobs_collected += 1
+                            try:
+                                print(f"[+] Added job {jobs_collected}: {title} at {company}")
+                            except UnicodeEncodeError:
+                                print(f"[+] Added job {jobs_collected}: {title.encode('ascii', 'ignore').decode()} at {company.encode('ascii', 'ignore').decode()}")
                             
                         except Exception as e:
-                            print(f"[!] Error processing Bayt job: {e}")
-                            continue
-                    
-                    # Check if there are more pages
-                    next_page = soup.find('a', class_='pager-next')
-                    if not next_page or 'disabled' in next_page.get('class', []):
+                            print(f"[!] Error extracting job card: {e}")
+                            
+                    # Pagination
+                    try:
+                        next_btn = page.locator('a.pager-next, a:has-text("Next")').first
+                        if next_btn.count() > 0 and 'disabled' not in (next_btn.get_attribute('class') or ''):
+                            next_url = next_btn.get_attribute('href')
+                            if next_url:
+                                if next_url.startswith('/'): next_url = f"https://www.bayt.com{next_url}"
+                                page.goto(next_url, timeout=30000)
+                                page_num += 1
+                                time.sleep(random.uniform(2, 4))
+                            else:
+                                break
+                        else:
+                            break
+                    except:
                         break
-                    
-                    page += 1
                         
-                except Exception as e:
-                    print(f"[!] Error fetching Bayt for query '{query}' page {page}: {e}")
-                    break
-    
+            except Exception as e:
+                print(f"[!] Error in Bayt search iteration: {e}")
+            finally:
+                page.close()
+                
+        browser.close()
+
     if len(information) != 0:
         current_values = get_values()
         start_index = len(current_values) if current_values else 0
         end_index = start_index + len(information)
-        
         append_rows(information)
-        if start_index > 0:
-            dropdown_menu(start_index, end_index)
-        
-        print(f"[+] Successfully added {len(information)} new jobs from Bayt.com to Google Sheets")
+        dropdown_menu(start_index, end_index)
+        print(f"[+] Successfully added {len(information)} new jobs from Bayt")
     else:
-        print("[+] No new jobs found from Bayt.com")
+        print("[+] No new jobs found from Bayt")
 
+def parse_relative_date(date_text):
+    """
+    Parse relative dates like "3 days ago", "Yesterday", "Just now"
+    """
+    if not date_text:
+        return today
+        
+    text = date_text.lower().strip()
+    
+    if "just now" in text or "minute" in text or "hour" in text or "today" in text:
+        return today
+        
+    if "yesterday" in text:
+        d = datetime.now() - timedelta(days=1)
+        return d.strftime('%Y-%m-%d')
+        
+    # "3 days ago"
+    match = re.search(r'(\d+)\s+day', text)
+    if match:
+        days = int(match.group(1))
+        d = datetime.now() - timedelta(days=days)
+        return d.strftime('%Y-%m-%d')
+        
+    match = re.search(r'(\d+)\s+week', text)
+    if match:
+        weeks = int(match.group(1))
+        d = datetime.now() - timedelta(weeks=weeks)
+        return d.strftime('%Y-%m-%d')
+        
+    match = re.search(r'(\d+)\s+month', text)
+    if match:
+        months = int(match.group(1))
+        d = datetime.now() - timedelta(days=months*30)
+        return d.strftime('%Y-%m-%d')
+        
+    return today
 
-def extract_country_from_location(location_str):
-    """Extract country code from location string."""
-    if not location_str:
-        return ''
-    
-    location_lower = location_str.lower()
-    
-    if 'usa' in location_lower or 'united states' in location_lower or 'us' in location_lower:
-        return 'US'
-    elif 'canada' in location_lower or 'ca' in location_lower:
-        return 'CA'
-    elif 'uae' in location_lower or 'dubai' in location_lower or 'united arab emirates' in location_lower:
-        return 'AE'
-    elif 'saudi' in location_lower or 'ksa' in location_lower:
-        return 'SA'
-    elif 'qatar' in location_lower:
-        return 'QA'
-    elif 'kuwait' in location_lower:
-        return 'KW'
-    elif 'bahrain' in location_lower:
-        return 'BH'
-    elif 'oman' in location_lower:
-        return 'OM'
-    
-    return location_str[:2].upper() if len(location_str) >= 2 else ''
-
+if __name__ == "__main__":
+    bayt()
