@@ -1,0 +1,41 @@
+# Configuration files with sensitive data
+config.py
+jobs-483606-75bebf488c8a.json
+config_example.py
+config_template.py
+credentials.json
+*.json
+!package.json
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+env/
+venv/
+ENV/
+.venv
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Logs
+*.log
+
+# API Keys and secrets
+.env
+.secrets
+
+# Added by automation for security
+config*.py
+sessions/
+
